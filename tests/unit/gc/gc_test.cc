@@ -131,3 +131,46 @@ TEST_F(WasmGCTest, Test_get_table_func_inst_rejects_non_func_ref)
     wasm_runtime_destroy_exec_env(exec_env);
     wasm_runtime_deinstantiate(module_inst);
 }
+
+TEST_F(WasmGCTest, Test_struct_field_abstract_ref)
+{
+    /* each one is called with 0 for the global and with 1 for the table */
+    const char *funcs[] = {
+        "null_count",     "struct_field", "func_field",
+        "concrete_field", "i31_field",    "default_fields"
+    };
+    const uint32 results[] = { 8, 7, 42, 5, 8, 2 };
+    const char *unsupported[] = { "struct_field_abstract_ref_global_get.wasm",
+                                  "struct_field_array_new_default.wasm",
+                                  "struct_field_i31_global_get.wasm" };
+    uint32 i, argv[1];
+
+    ASSERT_TRUE(load_wasm_file("struct_field_abstract_ref.wasm")) << error_buf;
+    module_inst = wasm_runtime_instantiate(module, 8192, 8192, error_buf,
+                                           sizeof(error_buf));
+    ASSERT_NE(module_inst, nullptr) << error_buf;
+
+    exec_env = wasm_runtime_create_exec_env(module_inst, 8192);
+    ASSERT_NE(exec_env, nullptr);
+    for (i = 0; i < 2 * sizeof(results) / sizeof(results[0]); i++) {
+        func_inst = wasm_runtime_lookup_function(module_inst, funcs[i / 2]);
+        ASSERT_NE(func_inst, nullptr) << funcs[i / 2];
+        argv[0] = i % 2;
+        ASSERT_TRUE(wasm_runtime_call_wasm(exec_env, func_inst, 1, argv))
+            << wasm_runtime_get_exception(module_inst);
+        EXPECT_EQ(argv[0], results[i / 2]) << funcs[i / 2] << " " << i % 2;
+    }
+
+    wasm_runtime_destroy_exec_env(exec_env);
+    wasm_runtime_deinstantiate(module_inst);
+    wasm_runtime_unload(module);
+
+    /* only the index of a global.get is kept, and an array can't be set as
+       a field */
+    for (i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+        error_buf[0] = '\0';
+        ASSERT_FALSE(load_wasm_file(unsupported[i])) << unsupported[i];
+        EXPECT_NE(strstr(error_buf, "unsupported constant expression"), nullptr)
+            << unsupported[i] << ": " << error_buf;
+    }
+}

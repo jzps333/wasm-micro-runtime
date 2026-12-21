@@ -450,6 +450,8 @@ typedef struct InitValue {
     uint8 flag;
 #if WASM_ENABLE_GC != 0
     uint8 gc_opcode;
+    /* for ref.i31, the flag of its i32 operand */
+    uint8 i31_operand_flag;
     WASMRefType ref_type;
 #endif
     WASMValue value;
@@ -713,6 +715,55 @@ destroy_init_expr(WASMModule *module, InitializerExpression *expr)
         destroy_init_expr_recursive(expr->u.binary.r_expr);
     }
     expr->u.binary.l_expr = expr->u.binary.r_expr = NULL;
+#endif
+}
+#endif
+
+#if WASM_ENABLE_GC != 0
+/* Only the value of a struct.new operand is kept, not its opcode, so the
+ * runtime can build a reference field only from these operands */
+static bool
+is_struct_field_init_supported(WASMModule *module, uint8 field_type,
+                               WASMRefType *field_ref_type,
+                               const InitValue *operand)
+{
+    if (operand->flag == INIT_EXPR_TYPE_REFNULL_CONST) {
+        return true;
+    }
+
+#if WASM_ENABLE_WAMR_COMPILER != 0
+    /* An AOT file keeps the raw field values, which can't hold a function,
+       an i31 value or a nested object */
+    (void)module;
+    (void)field_type;
+    (void)field_ref_type;
+    return false;
+#else
+    if (operand->flag == INIT_EXPR_TYPE_FUNCREF_CONST) {
+        return true;
+    }
+
+    if (operand->flag != WASM_OP_GC_PREFIX) {
+        /* e.g. global.get */
+        return false;
+    }
+
+    switch (operand->gc_opcode) {
+        case WASM_OP_STRUCT_NEW:
+        case WASM_OP_STRUCT_NEW_DEFAULT:
+            /* the runtime builds the object from the init values only in a
+               struct field, an eqref field would copy them as an object */
+            return wasm_reftype_is_subtype_of(
+                field_type, field_ref_type, REF_TYPE_STRUCTREF, NULL,
+                module->types, module->type_count);
+        case WASM_OP_REF_I31:
+            /* only the i32 value is kept, e.g. not the global of a
+               global.get */
+            return operand->i31_operand_flag == INIT_EXPR_TYPE_I32_CONST;
+        default:
+            /* e.g. array.new, the runtime can't set an array as a field */
+            return false;
+    }
 #endif
 }
 #endif
@@ -1210,7 +1261,10 @@ load_init_expr(WASMModule *module, const uint8 **p_buf, const uint8 *buf_end,
 
                         for (i = field_count; i > 0; i--) {
                             WASMRefType *field_ref_type = NULL;
+                            WASMValue field_value = { 0 };
+                            InitValue *operand;
                             uint32 field_idx = i - 1;
+                            uint8 field_flag = 0, field_gc_opcode = 0;
                             uint8 field_type =
                                 struct_type->fields[field_idx].field_type;
                             if (wasm_is_type_multi_byte_type(field_type)) {
@@ -1224,9 +1278,9 @@ load_init_expr(WASMModule *module, const uint8 **p_buf, const uint8 *buf_end,
                             }
 
                             if (!pop_const_expr_stack(
-                                    &const_expr_ctx, NULL, field_type,
-                                    field_ref_type, NULL,
-                                    &struct_init_values->fields[field_idx],
+                                    &const_expr_ctx, &field_flag, field_type,
+                                    field_ref_type, &field_gc_opcode,
+                                    &field_value,
 #if WASM_ENABLE_EXTENDED_CONST_EXPR != 0
                                     NULL,
 #endif
@@ -1235,6 +1289,72 @@ load_init_expr(WASMModule *module, const uint8 **p_buf, const uint8 *buf_end,
                                     module, struct_init_values);
                                 goto fail;
                             }
+
+                            /* pop leaves the entry in the stack */
+                            operand = &const_expr_ctx.stack[const_expr_ctx.sp];
+                            if (wasm_is_type_reftype(field_type)
+                                && !is_struct_field_init_supported(
+                                    module, field_type, field_ref_type,
+                                    operand)) {
+                                if (field_flag == WASM_OP_GC_PREFIX
+                                    && (field_gc_opcode == WASM_OP_STRUCT_NEW
+                                        || field_gc_opcode == WASM_OP_ARRAY_NEW
+                                        || field_gc_opcode
+                                               == WASM_OP_ARRAY_NEW_FIXED)) {
+                                    destroy_init_expr_data_recursive(
+                                        module, field_value.data);
+                                }
+                                set_error_buf_v(error_buf, error_buf_size,
+                                                "unsupported constant "
+                                                "expression in struct field %u",
+                                                field_idx);
+                                destroy_init_expr_data_recursive(
+                                    module, struct_init_values);
+                                goto fail;
+                            }
+#if WASM_ENABLE_WAMR_COMPILER == 0
+                            /* wamrc only accepts ref.null in a reference
+                               field, and writes the raw value */
+                            if (field_flag == WASM_OP_GC_PREFIX
+                                && field_gc_opcode
+                                       == WASM_OP_STRUCT_NEW_DEFAULT) {
+                                /* The value has lost the type index, take it
+                                   from the ref type of the operand and keep
+                                   it in init values without fields, so that
+                                   NULL data is only ref.null */
+                                WASMStructNewInitValues *default_values;
+
+                                if (!(default_values = loader_malloc(
+                                          offsetof(WASMStructNewInitValues,
+                                                   fields),
+                                          error_buf, error_buf_size))) {
+                                    destroy_init_expr_data_recursive(
+                                        module, struct_init_values);
+                                    goto fail;
+                                }
+                                default_values->type_idx =
+                                    operand->ref_type.ref_ht_typeidx.type_idx;
+                                default_values->count = 0;
+                                field_value.data = default_values;
+                            }
+                            if (field_flag == WASM_OP_GC_PREFIX
+                                && field_gc_opcode == WASM_OP_REF_I31) {
+                                /* Keep the i31 ref, not its i32 operand */
+                                field_value.gc_obj =
+                                    (wasm_obj_t)wasm_i31_obj_new(
+                                        field_value.u32);
+                            }
+                            /* The runtime takes UINT32_MAX as a null func
+                               ref, as 0 is a valid function index */
+                            if (field_flag == INIT_EXPR_TYPE_REFNULL_CONST
+                                && wasm_reftype_is_subtype_of(
+                                    field_type, field_ref_type,
+                                    REF_TYPE_FUNCREF, NULL, module->types,
+                                    module->type_count)) {
+                                field_value.u32 = UINT32_MAX;
+                            }
+#endif
+                            struct_init_values->fields[field_idx] = field_value;
                         }
 
                         cur_value.data = struct_init_values;
@@ -1453,10 +1573,12 @@ load_init_expr(WASMModule *module, const uint8 **p_buf, const uint8 *buf_end,
                     }
                     case WASM_OP_REF_I31:
                     {
+                        uint8 operand_flag;
+
                         /* POP(i32) */
-                        if (!pop_const_expr_stack(&const_expr_ctx, NULL,
-                                                  VALUE_TYPE_I32, NULL, NULL,
-                                                  &cur_value,
+                        if (!pop_const_expr_stack(&const_expr_ctx,
+                                                  &operand_flag, VALUE_TYPE_I32,
+                                                  NULL, NULL, &cur_value,
 #if WASM_ENABLE_EXTENDED_CONST_EXPR != 0
                                                   NULL,
 #endif
@@ -1475,6 +1597,8 @@ load_init_expr(WASMModule *module, const uint8 **p_buf, const uint8 *buf_end,
                                 error_buf, error_buf_size)) {
                             goto fail;
                         }
+                        const_expr_ctx.stack[const_expr_ctx.sp - 1]
+                            .i31_operand_flag = operand_flag;
                         break;
                     }
                     default:

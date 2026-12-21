@@ -1057,40 +1057,12 @@ instantiate_struct_global_recursive(WASMModule *module,
                 || wasm_reftype_is_subtype_of(
                     field_type, field_ref_type, REF_TYPE_FUNCREF, NULL,
                     module->types, module->type_count)) {
-                WASMType *wasm_type;
-                int32 heap_type =
-                    ref_type_map->ref_type->ref_ht_common.heap_type;
                 WASMValue *wasm_value = &init_values->fields[field_idx];
                 WASMValue field_value = { 0 };
 
-                bh_assert(heap_type >= 0);
-                wasm_type = module->types[heap_type];
-
-                bh_assert(wasm_type->type_flag == WASM_TYPE_STRUCT
-                          || wasm_type->type_flag == WASM_TYPE_ARRAY
-                          || wasm_type->type_flag == WASM_TYPE_FUNC);
-
-                if (wasm_type->type_flag == WASM_TYPE_STRUCT) {
-                    WASMStructNewInitValues *init_values1 =
-                        (WASMStructNewInitValues *)wasm_value->data;
-                    WASMStructObjectRef field =
-                        instantiate_struct_global_recursive(
-                            module, module_inst, heap_type,
-                            init_values1 ? INIT_EXPR_TYPE_STRUCT_NEW
-                                         : INIT_EXPR_TYPE_STRUCT_NEW_DEFAULT,
-                            init_values1, error_buf, error_buf_size);
-                    field_value.gc_obj = (WASMObjectRef)field;
-                    wasm_struct_obj_set_field(struct_obj, field_idx,
-                                              &field_value);
-                }
-                else if (wasm_type->type_flag == WASM_TYPE_ARRAY) {
-                    /* struct object's field is an array obj */
-                    set_error_buf(error_buf, error_buf_size,
-                                  "array as a field in struct object is "
-                                  "not supported in constant init expr");
-                    return NULL;
-                }
-                else if (wasm_type->type_flag == WASM_TYPE_FUNC) {
+                if (wasm_reftype_is_subtype_of(
+                        field_type, field_ref_type, REF_TYPE_FUNCREF, NULL,
+                        module->types, module->type_count)) {
                     WASMFuncObjectRef func_obj = NULL;
                     /* UINT32_MAX indicates that it is a null reference */
                     if (wasm_value->u32 != UINT32_MAX) {
@@ -1101,9 +1073,30 @@ instantiate_struct_global_recursive(WASMModule *module,
                         }
                     }
                     field_value.gc_obj = (WASMObjectRef)func_obj;
-                    wasm_struct_obj_set_field(struct_obj, field_idx,
-                                              &field_value);
                 }
+                else if (wasm_value->data) {
+                    /* Init values of a struct.new, or of a struct.new_default
+                       if they have no fields. The loader rejects array
+                       operands. The type may be a subtype of the field type */
+                    WASMStructNewInitValues *init_values1 =
+                        (WASMStructNewInitValues *)wasm_value->data;
+                    WASMStructObjectRef field;
+
+                    bh_assert(module->types[init_values1->type_idx]->type_flag
+                              == WASM_TYPE_STRUCT);
+                    field = instantiate_struct_global_recursive(
+                        module, module_inst, init_values1->type_idx,
+                        init_values1->count > 0
+                            ? INIT_EXPR_TYPE_STRUCT_NEW
+                            : INIT_EXPR_TYPE_STRUCT_NEW_DEFAULT,
+                        init_values1, error_buf, error_buf_size);
+                    if (!field) {
+                        return NULL;
+                    }
+                    field_value.gc_obj = (WASMObjectRef)field;
+                }
+                /* else ref.null: keep the null reference */
+                wasm_struct_obj_set_field(struct_obj, field_idx, &field_value);
             }
             else {
                 wasm_struct_obj_set_field(struct_obj, field_idx,
@@ -3143,9 +3136,7 @@ wasm_instantiate(WASMModule *module, WASMModuleInstance *parent,
                 case INIT_EXPR_TYPE_STRUCT_NEW:
                 case INIT_EXPR_TYPE_STRUCT_NEW_DEFAULT:
                 {
-                    WASMRttType *rtt_type;
                     WASMStructObjectRef struct_obj;
-                    WASMStructType *struct_type;
                     WASMStructNewInitValues *init_values = NULL;
                     uint32 type_idx;
 
@@ -3158,37 +3149,11 @@ wasm_instantiate(WASMModule *module, WASMModuleInstance *parent,
                         type_idx = init_expr->u.unary.v.type_index;
                     }
 
-                    struct_type = (WASMStructType *)module->types[type_idx];
-
-                    if (!(rtt_type = wasm_rtt_type_new(
-                              (WASMType *)struct_type, type_idx,
-                              module->rtt_types, module->type_count,
-                              &module->rtt_type_lock))) {
-                        set_error_buf(error_buf, error_buf_size,
-                                      "create rtt object failed");
+                    struct_obj = instantiate_struct_global_recursive(
+                        module, module_inst, type_idx, flag, init_values,
+                        error_buf, error_buf_size);
+                    if (!struct_obj) {
                         goto fail;
-                    }
-
-                    if (!(struct_obj = wasm_struct_obj_new_internal(
-                              module_inst->e->common.gc_heap_handle,
-                              rtt_type))) {
-                        set_error_buf(error_buf, error_buf_size,
-                                      "create struct object failed");
-                        goto fail;
-                    }
-
-                    if (flag == INIT_EXPR_TYPE_STRUCT_NEW) {
-                        uint32 field_idx;
-
-                        bh_assert(init_values->count
-                                  == struct_type->field_count);
-
-                        for (field_idx = 0; field_idx < init_values->count;
-                             field_idx++) {
-                            wasm_struct_obj_set_field(
-                                struct_obj, field_idx,
-                                &init_values->fields[field_idx]);
-                        }
                     }
 
                     ref = struct_obj;

@@ -36,6 +36,10 @@ wamr_unit_test_copy_wasm_files(gc_test
     ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/struct1.wasm
     ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/struct2.wasm
     ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/struct3.wasm
+    ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/struct_field_abstract_ref.wasm
+    ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/struct_field_abstract_ref_global_get.wasm
+    ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/struct_field_array_new_default.wasm
+    ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/struct_field_i31_global_get.wasm
     ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/table1.wasm
     ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/table_anyref_i31.wasm
     ${CMAKE_CURRENT_SOURCE_DIR}/wasm-apps/table_funcref.wasm
